@@ -1,0 +1,6 @@
+{
+  "name": "Compact Weather Card",
+  "filename": "compact-weather-card.js",
+  "render_readme": true,
+  "homeassistant": "2025.8.0"
+}

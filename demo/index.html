@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compact Weather Card Demo</title>
+<style>
+  :root {
+    --primary-text-color: #141414; --secondary-text-color: #5e5e5e; --disabled-text-color: #9e9e9e;
+    --divider-color: #e3e3e3; --card-background-color: #fff; --secondary-background-color: #f3f4f6;
+    --primary-color: #03a9f4; --primary-background-color: #fafafa;
+  }
+  body.dark {
+    --primary-text-color: #e1e1e1; --secondary-text-color: #9b9b9b; --divider-color: #3a3a3a;
+    --card-background-color: #1c1c1c; --secondary-background-color: #282828; --primary-background-color: #111;
+  }
+  body { margin: 0; padding: 16px; background: var(--primary-background-color); font-family: Roboto, -apple-system, system-ui, sans-serif; }
+  .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; color: var(--primary-text-color); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 480px)); gap: 16px; align-items: start; }
+</style>
+</head>
+<body>
+<div class="controls">
+  <label>Szenario <select id="scenario">
+    <option value="real">Echt: Frost-Warnung Kreis Tübingen + Rottenburg</option>
+    <option value="calm">Winterabend, keine Warnung</option>
+    <option value="storm">Sturm aktiv + Unwetter kommt</option>
+    <option value="summer">Sommer, hoher UV, Schutzfenster</option>
+    <option value="extreme">Extremes Unwetter, 3 Warnungen</option>
+    <option value="upcoming">Nur bevorstehende Warnung</option>
+    <option value="hourly">Wetter nur mit Stunden-Prognose</option>
+  </select></label>
+  <label>Sprache <select id="lang"><option>de</option><option>en</option></select></label>
+  <label><input type="checkbox" id="dark"> Dark Mode</label>
+  <label><input type="checkbox" id="details" checked> Regen & Wind</label>
+  <label><input type="checkbox" id="uvdetails" checked> UV-Details</label>
+</div>
+<div class="grid">
+  <div id="slot1"></div>
+  <div id="slot2" style="max-width:320px"></div>
+</div>
+
+<script>
+  // minimal stand-in for HA's ha-card
+  customElements.define("ha-card", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        `<style>:host{display:block;background:var(--card-background-color);border-radius:12px;border:1px solid var(--divider-color);color:var(--primary-text-color)}</style><slot></slot>`;
+    }
+  });
+</script>
+<script src="../compact-weather-card.js"></script>
+<script>
+  const H = 3600000;
+  const DAY = 24 * H;
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const noon = (offsetDays) => { const d = new Date(now + offsetDays * DAY); d.setHours(12, 0, 0, 0); return d.getTime(); };
+  const at = (hh, mm = 0) => { const d = new Date(now); d.setHours(hh, mm, 0, 0); return d.getTime(); };
+
+  const DEV_UV = "dev-openuv", DEV_DWD = "dev-dwd";
+  const ENTITIES = {
+    "sensor.openuv_aktueller_uv_index": { entity_id: "sensor.openuv_aktueller_uv_index", platform: "openuv", device_id: DEV_UV, translation_key: "current_uv_index" },
+    "sensor.openuv_maximaler_uv_index": { entity_id: "sensor.openuv_maximaler_uv_index", platform: "openuv", device_id: DEV_UV, translation_key: "max_uv_index" },
+    "binary_sensor.openuv_schutzfenster": { entity_id: "binary_sensor.openuv_schutzfenster", platform: "openuv", device_id: DEV_UV, translation_key: "protection_window" },
+    "sensor.dwd_aktuelle_warnstufe": { entity_id: "sensor.dwd_aktuelle_warnstufe", platform: "dwd_weather_warnings", device_id: DEV_DWD, translation_key: "current_warning_level" },
+    "sensor.kreis_tubingen_aktuelle_warnstufe": { entity_id: "sensor.kreis_tubingen_aktuelle_warnstufe", platform: "dwd_weather_warnings", device_id: "dev-tue", translation_key: "current_warning_level" },
+    "sensor.rottenburg_aktuelle_warnstufe": { entity_id: "sensor.rottenburg_aktuelle_warnstufe", platform: "dwd_weather_warnings", device_id: "dev-rot", translation_key: "current_warning_level" },
+    "sensor.dwd_vorwarnstufe": { entity_id: "sensor.dwd_vorwarnstufe", platform: "dwd_weather_warnings", device_id: DEV_DWD, translation_key: "advance_warning_level" },
+  };
+
+  function dwd(warnings) {
+    const attrs = { region_name: "Stadt Stuttgart", region_id: 108111000, warning_count: warnings.length };
+    warnings.forEach((w, i) => {
+      const p = `warning_${i + 1}_`;
+      Object.assign(attrs, { [p + "name"]: w.name, [p + "type"]: 0, [p + "level"]: w.level, [p + "headline"]: `Amtliche WARNUNG vor ${w.name}`,
+        [p + "description"]: w.desc, [p + "instruction"]: w.instr || "", [p + "start"]: iso(w.start), [p + "end"]: iso(w.end), [p + "color"]: "#ffff00" });
+    });
+    return { state: String(Math.max(0, ...warnings.map((w) => w.level))), attributes: attrs };
+  }
+
+  function daily(rows) {
+    return rows.map(([d, condition, lo, hi, precip, wind, bearing, prob]) => ({
+      datetime: iso(noon(d)), condition, templow: lo, temperature: hi, precipitation: precip, wind_speed: wind, wind_bearing: bearing,
+      ...(prob !== undefined ? { precipitation_probability: prob } : {}),
+    }));
+  }
+
+  // copied from the live Home Assistant on 2026-12-15 (current sensor only, no advance sensor)
+  const REAL_DWD = {
+    "sensor.kreis_tubingen_aktuelle_warnstufe": { state: "1", attributes: {
+      region_name: "Kreis Tübingen", region_id: 108416000, warning_count: 1, warning_1_name: "FROST", warning_1_type: 22, warning_1_level: 1,
+      warning_1_headline: "Amtliche WARNUNG vor FROST", warning_1_description: "Es tritt leichter Frost bis -2 °C auf.",
+      warning_1_instruction: "Hinweis auf: \n · mögliche Frostschäden\n\nHandlungsempfehlungen: \n · ggf. Frostschutzmaßnahmen ergreifen",
+      warning_1_start: "2026-12-15T23:00:00+00:00", warning_1_end: "2026-12-16T08:00:00+00:00", warning_1_color: "#ffeb3b" } },
+    "sensor.rottenburg_aktuelle_warnstufe": { state: "0", attributes: { region_name: "Stadt Rottenburg am Neckar", region_id: 808416036, warning_count: 0 } },
+  };
+
+  const SCENARIOS = {
+    real: {
+      weather: { state: "clear-night", temperature: 1.6, wind_speed: 7.6, wind_bearing: 253 },
+      sun: "below_horizon", uv: 0.27, uvMax: [0.68, at(12, 21)], window: null,
+      current: [], advance: [], dwdReal: true,
+      forecast: daily([[0, "partlycloudy", -1, 4, 0, 9, 250], [1, "cloudy", -2, 3, 0, 8, 240]]),
+    },
+    calm: {
+      weather: { state: "clear-night", temperature: 1.6, wind_speed: 7.6, wind_bearing: 253 },
+      sun: "below_horizon", uv: 0.27, uvMax: [0.68, at(12, 21)], window: null,
+      current: [], advance: [],
+      forecast: daily([[0, "partlycloudy", -1, 4, 0, 9, 250], [1, "rainy", 2, 7, 2.4, 18, 220], [2, "cloudy", 1, 5, 0.3, 12, 200]]),
+    },
+    storm: {
+      weather: { state: "windy-variant", temperature: 9.4, apparent_temperature: 5.1, wind_speed: 46, wind_bearing: 240 },
+      sun: "above_horizon", uv: 0.9, uvMax: [1.2, at(12, 30)], window: null,
+      current: [{ name: "STURMBÖEN", level: 2, start: now - 2 * H, end: now + 3 * H, desc: "Es treten Sturmböen mit Geschwindigkeiten um 75 km/h (21 m/s, 40 kn, Bft 9) aus westlicher Richtung auf.", instr: "Achten Sie besonders auf herabstürzende Äste, Dachziegel oder Gegenstände." }],
+      advance: [{ name: "ORKANARTIGE BÖEN", level: 3, start: now + 5 * H, end: now + DAY, desc: "Es treten orkanartige Böen mit Geschwindigkeiten um 110 km/h auf." }],
+      forecast: daily([[0, "windy-variant", 6, 10, 3.1, 46, 240], [1, "pouring", 4, 8, 12.6, 38, 250, 90]]),
+    },
+    summer: {
+      weather: { state: "sunny", temperature: 29.3, apparent_temperature: 31, wind_speed: 8, wind_bearing: 90 },
+      sun: "above_horizon", uv: 7.4, uvMax: [8.6, at(13, 20)], window: { on: true, start: at(10, 40), end: now + 3 * H },
+      current: [], advance: [],
+      forecast: daily([[0, "sunny", 16, 31, 0, 10, 90], [1, "lightning-rainy", 18, 27, 6.8, 22, 200, 70]]),
+    },
+    extreme: {
+      weather: { state: "lightning-rainy", temperature: 21.8, wind_speed: 64, wind_bearing: 200 },
+      sun: "above_horizon", uv: 2.1, uvMax: [6.2, at(13)], window: { on: false, start: at(11), end: now + 2 * H },
+      current: [
+        { name: "EXTREMES UNWETTER mit HAGEL", level: 4, start: now - H, end: now + 2 * H, desc: "Es tritt ein extremes Unwetter mit Hagel um 5 cm, Starkregen um 50 l/m² und Orkanböen um 120 km/h auf.", instr: "ACHTUNG! Hinweis auf mögliche Gefahren: Verbreitet schwere Schäden an Gebäuden. Suchen Sie einen sicheren Raum auf." },
+        { name: "STARKREGEN", level: 3, start: now - H, end: now + 4 * H, desc: "Es tritt Starkregen mit Niederschlagsmengen um 30 l/m² pro Stunde auf." },
+        { name: "STURMBÖEN", level: 2, start: now - H, end: now + 3 * H, desc: "Es treten Sturmböen um 80 km/h auf." },
+      ],
+      advance: [],
+      forecast: daily([[0, "lightning-rainy", 15, 27, 34, 64, 200, 100], [1, "rainy", 13, 19, 4.2, 20, 260, 60]]),
+    },
+    upcoming: {
+      weather: { state: "cloudy", temperature: -1.2, wind_speed: 12, wind_bearing: 45 },
+      sun: "above_horizon", uv: 0.4, uvMax: [0.9, at(12)], window: null,
+      current: [],
+      advance: [{ name: "GLÄTTE", level: 1, start: now + 6 * H, end: now + 18 * H, desc: "Es tritt leichter Frost um -2 °C auf. Gebietsweise wird es glatt." }],
+      forecast: daily([[0, "cloudy", -3, 1, 0, 12, 45], [1, "snowy", -4, 0, 3, 15, 30, 80]]),
+    },
+    hourly: {
+      weather: { state: "partlycloudy", temperature: 14.2, wind_speed: 14, wind_bearing: 300, features: 2 },
+      sun: "above_horizon", uv: 3.8, uvMax: [4.4, at(13)], window: { on: true, start: at(11, 20), end: now + H },
+      current: [], advance: [],
+      forecast: Array.from({ length: 48 }, (_, i) => {
+        const t = now + i * H;
+        const hr = new Date(t).getHours();
+        const tomorrow = new Date(t).getDate() !== new Date(now).getDate();
+        return { datetime: iso(t), condition: tomorrow && hr > 12 ? "rainy" : tomorrow ? "cloudy" : "partlycloudy",
+          temperature: 10 + 6 * Math.sin(((hr - 9) / 24) * 2 * Math.PI), precipitation: tomorrow && hr > 12 ? 0.6 : 0, wind_speed: 10 + (hr % 7), wind_bearing: 280 };
+      }),
+    },
+  };
+
+  function buildHass(name, lang) {
+    const s = SCENARIOS[name];
+    const w = s.weather;
+    const states = {
+      "weather.forecast_home": { entity_id: "weather.forecast_home", state: w.state, attributes: {
+        temperature_unit: "°C", wind_speed_unit: "km/h", precipitation_unit: "mm", temperature: w.temperature,
+        ...(w.apparent_temperature !== undefined ? { apparent_temperature: w.apparent_temperature } : {}),
+        wind_speed: w.wind_speed, wind_bearing: w.wind_bearing, humidity: 80, supported_features: w.features ?? 3, friendly_name: "Zuhause" } },
+      "sun.sun": { entity_id: "sun.sun", state: s.sun, attributes: {} },
+      "sensor.openuv_aktueller_uv_index": { state: String(s.uv), attributes: { unit_of_measurement: "UV index" } },
+      "sensor.openuv_maximaler_uv_index": { state: String(s.uvMax[0]), attributes: { time: iso(s.uvMax[1]), unit_of_measurement: "UV index" } },
+      "binary_sensor.openuv_schutzfenster": s.window
+        ? { state: s.window.on ? "on" : "off", attributes: { start_time: iso(s.window.start), end_time: iso(s.window.end) } }
+        : { state: "off", attributes: {} },
+      "sensor.dwd_aktuelle_warnstufe": dwd(s.current),
+      "sensor.dwd_vorwarnstufe": dwd(s.advance),
+      ...REAL_DWD,
+    };
+    return {
+      states, entities: ENTITIES, language: lang, locale: { language: lang, time_zone: "server" }, config: { time_zone: "Europe/Berlin" },
+      connection: {
+        subscribeMessage(cb, msg) {
+          setTimeout(() => cb({ type: msg.forecast_type, forecast: s.forecast }), 150);
+          return Promise.resolve(() => {});
+        },
+      },
+    };
+  }
+
+  const cards = [];
+  function mount(slot) {
+    const el = document.createElement("compact-weather-card");
+    document.getElementById(slot).appendChild(el);
+    cards.push(el);
+  }
+  mount("slot1");
+  mount("slot2");
+
+  function update() {
+    const scenario = document.getElementById("scenario").value;
+    const lang = document.getElementById("lang").value;
+    document.body.classList.toggle("dark", document.getElementById("dark").checked);
+    const hass = buildHass(scenario, lang);
+    for (const el of cards) {
+      // a new scenario means new forecast data: remount the subscription
+      el._unsubscribe?.();
+      el._forecast = undefined;
+      el._hass = hass;
+      el.setConfig({
+        entity: "weather.forecast_home", uv_entity: "sensor.openuv_aktueller_uv_index", warning_entity: SCENARIOS[scenario].dwdReal
+          ? ["sensor.kreis_tubingen_aktuelle_warnstufe", "sensor.rottenburg_aktuelle_warnstufe"]
+          : "sensor.dwd_aktuelle_warnstufe",
+        show_details: document.getElementById("details").checked, show_uv_details: document.getElementById("uvdetails").checked,
+      });
+      el.hass = hass;
+      el._subscribe();
+    }
+  }
+  document.querySelectorAll("select, input").forEach((el) => el.addEventListener("change", update));
+  update();
+</script>
+</body>
+</html>
